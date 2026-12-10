@@ -18,7 +18,7 @@ from matplotlib.ticker import MultipleLocator
 
 from sklearn.base import clone
 
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import LogisticRegression, Ridge
 
 from sklearn.metrics import (
     accuracy_score,
@@ -29,15 +29,20 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
     average_precision_score,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
     roc_curve,
     precision_recall_curve,
 )
+
+from scipy.stats import spearmanr
 
 from sklearn.preprocessing import StandardScaler
 
 from sklearn.pipeline import Pipeline
 
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedKFold, GroupShuffleSplit, LeaveOneOut
 
 
 # CONFIGURATION
@@ -83,7 +88,12 @@ RUN_AIA = False #false True
 RUN_LEARNED_LIA = True
 CREATE_FIGURES = True
 RUN_SUBJECT_LEVEL_MIA = True
+RUN_UPDATE_LIA = True
+MIA_GROUP_SPLITS = 25
+MIA_GROUP_TEST_SIZE = 0.40
+MIA_PERMUTATIONS = 100
 
+# Threat model:
 ATTRIBUTE_SOURCE = "groups"
 ATTRIBUTE_ATTACK_TYPE = "Subject_Identity_Inference"
 
@@ -668,9 +678,7 @@ def probability_features(
     })
 
 
-
 #  SAFE METRICS
-
 
 def safe_auc(
     y_true,
@@ -839,6 +847,39 @@ def mia_metrics(
     }
 
 
+def bootstrap_auc_ci(y_true, scores, n_boot=1000, seed=42):
+    """Percentile CI from a subject-level bootstrap of held-out clients."""
+    y_true = np.asarray(y_true).astype(int)
+    scores = np.asarray(scores, dtype=float)
+    rng = np.random.default_rng(seed)
+    values = []
+    n = len(y_true)
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        if len(np.unique(y_true[idx])) < 2:
+            continue
+        values.append(roc_auc_score(y_true[idx], scores[idx]))
+    if len(values) < 20:
+        return np.nan, np.nan
+    return tuple(np.percentile(values, [2.5, 97.5]).astype(float))
+
+
+# SUBJECT-LEVEL MIA CALIBRATION
+
+def build_subject_mia_table(attack_data):
+    feature_columns = [
+        "Probability", "Confidence", "Margin", "Entropy"
+    ]
+    grouped = attack_data.groupby(
+        ["Subject", "Membership"]
+    )[feature_columns].agg(["mean", "std", "median"])
+    grouped.columns = [
+        f"{feature}_{stat}".replace(" ", "_")
+        for feature, stat in grouped.columns
+    ]
+    return grouped.reset_index()
+
+
 # MIA ATTACK
 
 def run_mia(
@@ -990,304 +1031,234 @@ def run_mia(
             index=False
         )
 
-        membership = (
-            attack_data["Membership"]
-            .values
-            .astype(int)
-        )
+        # Aggregate all overlapping windows to one observation per client.
+        # The attack target is client membership (one subject = one client),
+        subject_heuristic = attack_data.groupby(
+            ["Subject", "Membership"], as_index=False
+        ).agg({
+            "Loss": "mean",
+            "Confidence": "mean",
+            "Entropy": "mean",
+            "Correct": "mean"
+        })
 
-        # HEURISTIC ATTACKS
+        membership = subject_heuristic["Membership"].values.astype(int)
 
+        # HEURISTIC CLIENT-LEVEL ATTACKS
         heuristic_attacks = {
-
-            "Loss":
-                -attack_data["Loss"].values,
-
-            "Confidence":
-                attack_data["Confidence"].values,
-
-            "Entropy":
-                -attack_data["Entropy"].values,
-
-            "Correctness":
-                attack_data["Correct"].values
+            "Loss": -subject_heuristic["Loss"].values,
+            "Confidence": subject_heuristic["Confidence"].values,
+            "Entropy": -subject_heuristic["Entropy"].values,
+            "Correctness": subject_heuristic["Correct"].values
         }
 
-        for attack_name, scores in (
-            heuristic_attacks.items()
-        ):
+        for attack_name, scores in heuristic_attacks.items():
 
-            if attack_name == "Correctness":
-
-                predictions = (
-                    scores >= 0.5
-                ).astype(int)
-
-            else:
-
-                threshold = np.median(
-                    scores
-                )
-
-                predictions = (
-                    scores >= threshold
-                ).astype(int)
+            threshold = (
+                0.5 if attack_name == "Correctness"
+                else np.median(scores)
+            )
+            predictions = (scores >= threshold).astype(int)
 
             metrics = mia_metrics(
-                membership,
-                scores,
-                predictions
+                membership, scores, predictions
             )
-
             metrics["Fold"] = fold
+            metrics["Attack"] = f"MIA_{attack_name}_ClientLevel"
+            metrics["Inference_Unit"] = "client/subject"
+            metrics["N_Subjects"] = len(subject_heuristic)
+            all_results.append(metrics)
 
-            metrics["Attack"] = (
-                f"MIA_{attack_name}"
+            fpr, tpr, thresholds = roc_curve(membership, scores)
+            roc_records.append(pd.DataFrame({
+                "Fold": fold,
+                "Attack": f"MIA_{attack_name}_ClientLevel",
+                "FPR": fpr,
+                "TPR": tpr,
+                "Threshold": thresholds
+            }))
+
+            precision, recall, _ = precision_recall_curve(
+                membership, scores
             )
+            pr_records.append(pd.DataFrame({
+                "Fold": fold,
+                "Attack": f"MIA_{attack_name}_ClientLevel",
+                "Precision": precision,
+                "Recall": recall
+            }))
 
-            all_results.append(
-                metrics
-            )
-
-            # ROC data
-
-            fpr, tpr, thresholds = roc_curve(
-                membership,
-                scores
-            )
-
-            roc_records.append(
-                pd.DataFrame({
-
-                    "Fold":
-                        fold,
-
-                    "Attack":
-                        f"MIA_{attack_name}",
-
-                    "FPR":
-                        fpr,
-
-                    "TPR":
-                        tpr,
-
-                    "Threshold":
-                        thresholds
-                })
-            )
-
-            # PR data
-
-            precision, recall, pr_thresholds = (
-                precision_recall_curve(
-                    membership,
-                    scores
-                )
-            )
-
-            pr_records.append(
-                pd.DataFrame({
-
-                    "Fold":
-                        fold,
-
-                    "Attack":
-                        f"MIA_{attack_name}",
-
-                    "Precision":
-                        precision,
-
-                    "Recall":
-                        recall
-                })
-            )
-
-        # LEARNED MIA
-
+        # LEARNED MIA: SUBJECT-DISJOINT CALIBRATION/EVALUATION
         if RUN_LEARNED_MIA:
 
+            subject_attack_data = build_subject_mia_table(attack_data)
+            subject_attack_data.to_csv(
+                os.path.join(
+                    MIA_RESULTS_DIR,
+                    f"MIA_Fold_{fold}_Subject_Level.csv"
+                ),
+                index=False
+            )
+
             feature_columns = [
-
-                "Probability",
-
-                "Confidence",
-
-                "Margin",
-
-                "Entropy",
-
-                "Loss",
-
-                "Correct"
+                c for c in subject_attack_data.columns
+                if c not in ["Subject", "Membership"]
             ]
+            X_attack = subject_attack_data[feature_columns].values
+            y_attack = subject_attack_data["Membership"].values.astype(int)
+            subject_ids = subject_attack_data["Subject"].astype(str).values
 
-            X_attack = (
-                attack_data[
-                    feature_columns
-                ]
-                .values
-            )
+            if len(np.unique(y_attack)) == 2 and len(subject_attack_data) >= 4:
 
-            y_attack = (
-                attack_data[
-                    "Membership"
-                ]
-                .values
-                .astype(int)
-            )
-
-            class_counts = np.bincount(
-                y_attack
-            )
-
-            if len(class_counts) >= 2:
-
-                min_count = (
-                    class_counts.min()
-                )
-
-                n_splits = min(
-                    ATTACK_CV_FOLDS,
-                    min_count
-                )
-
-                if n_splits >= 2:
-
-                    pipeline = Pipeline([
-
-                        (
-                            "scaler",
-                            StandardScaler()
-                        ),
-
-                        (
-                            "classifier",
-                            LogisticRegression(
-                                max_iter=ATTACK_MAX_ITER,
-                                class_weight="balanced",
-                                random_state=RANDOM_STATE
-                            )
-                        )
-                    ])
-
-                    attack_scores = np.zeros(
-                        len(y_attack)
-                    )
-
-                    skf = StratifiedKFold(
-                        n_splits=n_splits,
-                        shuffle=True,
+                pipeline = Pipeline([
+                    ("scaler", StandardScaler()),
+                    ("classifier", LogisticRegression(
+                        max_iter=ATTACK_MAX_ITER,
+                        class_weight="balanced",
                         random_state=RANDOM_STATE
-                    )
+                    ))
+                ])
 
-                    for train_pos, test_pos in (
-                        skf.split(
-                            X_attack,
-                            y_attack
-                        )
-                    ):
+                splitter = GroupShuffleSplit(
+                    n_splits=MIA_GROUP_SPLITS,
+                    test_size=MIA_GROUP_TEST_SIZE,
+                    random_state=RANDOM_STATE
+                )
 
-                        local_model = clone(
-                            pipeline
-                        )
+                permutation_scores = []
+                valid_splits = []
 
-                        local_model.fit(
-                            X_attack[train_pos],
-                            y_attack[train_pos]
-                        )
+                for repeat, (train_pos, test_pos) in enumerate(
+                    splitter.split(X_attack, y_attack, groups=subject_ids),
+                    start=1
+                ):
+                    # Both classes must occur on both sides for ROC-AUC.
+                    if (len(np.unique(y_attack[train_pos])) < 2 or
+                            len(np.unique(y_attack[test_pos])) < 2):
+                        continue
 
-                        attack_scores[test_pos] = (
-                            local_model
-                            .predict_proba(
-                                X_attack[test_pos]
-                            )[:, 1]
-                        )
+                    assert set(subject_ids[train_pos]).isdisjoint(
+                        set(subject_ids[test_pos])
+                    ), "MIA attack split contains shared subjects."
 
-                    # Primary metrics remain ROC-AUC/PR-AUC.
-
-                    predictions = (
-                        attack_scores >= 0.5
-                    ).astype(int)
+                    local_model = clone(pipeline)
+                    local_model.fit(X_attack[train_pos], y_attack[train_pos])
+                    scores = local_model.predict_proba(X_attack[test_pos])[:, 1]
+                    predictions = (scores >= 0.5).astype(int)
 
                     metrics = mia_metrics(
-                        y_attack,
-                        attack_scores,
-                        predictions
+                        y_attack[test_pos], scores, predictions
                     )
-
-                    metrics["Fold"] = fold
-
-                    metrics["Attack"] = (
-                        "MIA_Learned_Logistic"
+                    ci_low, ci_high = bootstrap_auc_ci(
+                        y_attack[test_pos], scores,
+                        n_boot=1000,
+                        seed=RANDOM_STATE + fold * 1000 + repeat
                     )
+                    metrics["ROC_AUC_CI_95_Lower"] = ci_low
+                    metrics["ROC_AUC_CI_95_Upper"] = ci_high
+                    metrics.update({
+                        "Fold": fold,
+                        "Attack": "MIA_Learned_Logistic_SubjectDisjoint",
+                        "Attack_Repeat": repeat,
+                        "N_Train_Subjects": len(train_pos),
+                        "N_Test_Subjects": len(test_pos)
+                    })
+                    all_results.append(metrics)
 
-                    all_results.append(
-                        metrics
+                    fpr, tpr, thresholds = roc_curve(
+                        y_attack[test_pos], scores
                     )
+                    roc_records.append(pd.DataFrame({
+                        "Fold": fold,
+                        "Attack": "MIA_Learned_Logistic_SubjectDisjoint",
+                        "Attack_Repeat": repeat,
+                        "FPR": fpr,
+                        "TPR": tpr,
+                        "Threshold": thresholds
+                    }))
 
-                    attack_data[
-                        "Learned_MIA_Score"
-                    ] = attack_scores
+                    precision, recall, _ = precision_recall_curve(
+                        y_attack[test_pos], scores
+                    )
+                    pr_records.append(pd.DataFrame({
+                        "Fold": fold,
+                        "Attack": "MIA_Learned_Logistic_SubjectDisjoint",
+                        "Attack_Repeat": repeat,
+                        "Precision": precision,
+                        "Recall": recall
+                    }))
 
-                    attack_data[
-                        "Learned_MIA_Prediction"
-                    ] = predictions
+                    valid_splits.append({
+                        "Fold": fold,
+                        "Repeat": repeat,
+                        "Train_Subjects": ";".join(subject_ids[train_pos]),
+                        "Test_Subjects": ";".join(subject_ids[test_pos]),
+                        "ROC_AUC": safe_auc(y_attack[test_pos], scores)
+                    })
 
-                    attack_data.to_csv(
+                # Subject-label permutation control. This tests whether the
+                # observed score exceeds what can be obtained from arbitrary
+                # assignment of client membership labels to subject summaries.
+                if valid_splits:
+                    control_rng = np.random.default_rng(
+                        RANDOM_STATE + int(fold)
+                    )
+                    null_aucs = []
+                    for perm in range(MIA_PERMUTATIONS):
+                        permuted_y = control_rng.permutation(y_attack)
+                        for train_pos, test_pos in splitter.split(
+                            X_attack, permuted_y, groups=subject_ids
+                        ):
+                            if (len(np.unique(permuted_y[train_pos])) < 2 or
+                                    len(np.unique(permuted_y[test_pos])) < 2):
+                                continue
+                            perm_model = clone(pipeline)
+                            perm_model.fit(
+                                X_attack[train_pos], permuted_y[train_pos]
+                            )
+                            perm_scores = perm_model.predict_proba(
+                                X_attack[test_pos]
+                            )[:, 1]
+                            null_auc = safe_auc(
+                                permuted_y[test_pos], perm_scores
+                            )
+                            if np.isfinite(null_auc):
+                                null_aucs.append(null_auc)
+
+                    observed_auc = np.nanmean([
+                        x["ROC_AUC"] for x in valid_splits
+                    ])
+                    permutation_p = (
+                        (1 + np.sum(np.asarray(null_aucs) >= observed_auc))
+                        / (1 + len(null_aucs))
+                        if null_aucs else np.nan
+                    )
+                    pd.DataFrame([{
+                        "Fold": fold,
+                        "Observed_Subject_Disjoint_ROC_AUC": observed_auc,
+                        "Permutation_N": len(null_aucs),
+                        "Null_ROC_AUC_Mean": (
+                            float(np.mean(null_aucs)) if null_aucs else np.nan
+                        ),
+                        "Null_ROC_AUC_SD": (
+                            float(np.std(null_aucs, ddof=1))
+                            if len(null_aucs) > 1 else np.nan
+                        ),
+                        "Permutation_p_value": permutation_p
+                    }]).to_csv(
                         os.path.join(
                             MIA_RESULTS_DIR,
-                            f"MIA_Fold_{fold}_Complete.csv"
+                            f"MIA_Fold_{fold}_Subject_Permutation_Control.csv"
                         ),
                         index=False
                     )
 
-                    fpr, tpr, thresholds = roc_curve(
-                        y_attack,
-                        attack_scores
-                    )
-
-                    roc_records.append(
-                        pd.DataFrame({
-
-                            "Fold":
-                                fold,
-
-                            "Attack":
-                                "MIA_Learned_Logistic",
-
-                            "FPR":
-                                fpr,
-
-                            "TPR":
-                                tpr,
-
-                            "Threshold":
-                                thresholds
-                        })
-                    )
-
-                    precision, recall, _ = (
-                        precision_recall_curve(
-                            y_attack,
-                            attack_scores
-                        )
-                    )
-
-                    pr_records.append(
-                        pd.DataFrame({
-
-                            "Fold":
-                                fold,
-
-                            "Attack":
-                                "MIA_Learned_Logistic",
-
-                            "Precision":
-                                precision,
-
-                            "Recall":
-                                recall
-                        })
+                    pd.DataFrame(valid_splits).to_csv(
+                        os.path.join(
+                            MIA_RESULTS_DIR,
+                            f"MIA_Fold_{fold}_Subject_Disjoint_Splits.csv"
+                        ),
+                        index=False
                     )
 
         # SUBJECT LEVEL MIA
@@ -1411,7 +1382,7 @@ def run_mia(
             "Attack":
                 attack,
 
-            "N_Folds":
+            "N_Evaluations":
                 len(subset)
         }
 
@@ -2541,6 +2512,12 @@ def run_lia(
         results
     )
 
+    if not lia_df.empty:
+        lia_df["Inference_Unit"] = "record"
+        lia_df["Interpretation"] = (
+            "Authorised stress-task prediction reference; not an independent privacy leak"
+        )
+
     if lia_df.empty:
 
         return (
@@ -2683,6 +2660,122 @@ def run_lia(
         roc_df,
         pr_df
     )
+
+
+# CLIENT-UPDATE LABEL-DISTRIBUTION INFERENCE
+def run_update_lia(assignments):
+    rows = []
+    prediction_rows = []
+    update_feature_dir = RESULTS_DIR
+
+    for fold in sorted(assignments["Fold"].unique()):
+        path = os.path.join(
+            update_feature_dir,
+            f"Federated_Fold_{fold}_Privacy_Update_Features.csv"
+        )
+        if not os.path.exists(path):
+            print(f"[UPDATE-LIA] Missing update audit file: {path}")
+            continue
+
+        df = pd.read_csv(path)
+        target_path = os.path.join(
+            update_feature_dir,
+            f"Federated_Fold_{fold}_Privacy_Update_GroundTruth.csv"
+        )
+        if not os.path.exists(target_path):
+            print(f"[UPDATE-LIA] Missing evaluation-only target file: {target_path}")
+            continue
+        target_df = pd.read_csv(target_path)
+        required = {"Subject", "Samples", "Defended_Update_Norm"}
+        target_required = {"Subject", "Round", "Client_Stress_Fraction"}
+        if not required.issubset(df.columns) or not target_required.issubset(target_df.columns):
+            print(f"[UPDATE-LIA] Fold {fold}: attacker features or isolated target columns missing")
+            continue
+        # Join the evaluation-only target after reading the attacker-visible
+        # feature file. The target is never placed in the feature matrix.
+        df = df.merge(
+            target_df[["Round", "Subject", "Client_Stress_Fraction"]],
+            on=["Round", "Subject"], how="inner", validate="one_to_one"
+        )
+
+        # Use only update information assumed observable by the attacker.
+        feature_columns = [
+            "Samples", "Defended_Update_Norm"
+        ]
+        if "Defense_Mode" in df.columns:
+            modes = df["Defense_Mode"].dropna().unique()
+            # Clip scaling factor is omitted under DP because it is derived
+            # from the pre-noise update norm and would be an extra side channel.
+            if len(modes) and modes[0] != "clip_dp" and "Clip_Scaling_Factor" in df:
+                feature_columns.append("Clip_Scaling_Factor")
+
+        subject_df = df.groupby("Subject", as_index=False).agg({
+            **{c: "mean" for c in feature_columns},
+            "Client_Stress_Fraction": "mean"
+        })
+        if len(subject_df) < 4:
+            continue
+
+        X = subject_df[feature_columns].replace(
+            [np.inf, -np.inf], np.nan
+        ).fillna(0.0).values
+        y_target = subject_df["Client_Stress_Fraction"].values.astype(float)
+        subjects = subject_df["Subject"].astype(str).values
+
+        # Leave-one-client-out: no client or its overlapping windows/rounds
+        # appears in both attack training and evaluation.
+        loo = LeaveOneOut()
+        predictions = np.full(len(y_target), np.nan)
+        for train_idx, test_idx in loo.split(X, y_target):
+            assert set(subjects[train_idx]).isdisjoint(
+                set(subjects[test_idx])
+            )
+            attack_model = Pipeline([
+                ("scale", StandardScaler()),
+                ("ridge", Ridge(alpha=1.0))
+            ])
+            attack_model.fit(X[train_idx], y_target[train_idx])
+            predictions[test_idx] = attack_model.predict(X[test_idx])
+
+        mae = float(mean_absolute_error(y_target, predictions))
+        rmse = float(np.sqrt(mean_squared_error(y_target, predictions)))
+        r2 = float(r2_score(y_target, predictions)) if len(y_target) > 2 else np.nan
+        rho, rho_p = spearmanr(y_target, predictions)
+
+        rows.append({
+            "Fold": fold,
+            "Attack": "LIA_ClientUpdate_StressPrevalence",
+            "Inference_Unit": "client/subject",
+            "N_Clients": len(subject_df),
+            "MAE": mae,
+            "RMSE": rmse,
+            "R2": r2,
+            "Spearman_Rho": float(rho),
+            "Spearman_p_value": float(rho_p)
+        })
+
+        for i, subject in enumerate(subjects):
+            prediction_rows.append({
+                "Fold": fold,
+                "Subject": subject,
+                "True_Stress_Fraction": y_target[i],
+                "Inferred_Stress_Fraction": predictions[i],
+                "Absolute_Error": abs(y_target[i] - predictions[i])
+            })
+
+    result_df = pd.DataFrame(rows)
+    prediction_df = pd.DataFrame(prediction_rows)
+    if not result_df.empty:
+        result_df.to_csv(
+            os.path.join(LIA_RESULTS_DIR, "LIA_ClientUpdate_Results.csv"),
+            index=False
+        )
+    if not prediction_df.empty:
+        prediction_df.to_csv(
+            os.path.join(LIA_RESULTS_DIR, "LIA_ClientUpdate_Predictions.csv"),
+            index=False
+        )
+    return result_df, prediction_df
 
 
 # PUBLICATION FIGURE: MIA ROC
@@ -3132,7 +3225,7 @@ def plot_mia_performance(
             +
             bar.get_width() / 2,
             mean + 0.025,
-            f"{mean:.3f}",
+            f"{mean:.4f}",
             ha="center",
             va="bottom",
             fontsize=9
@@ -3388,7 +3481,7 @@ def plot_aia_performance(
             +
             bar.get_width() / 2,
             mean + 0.025,
-            f"{mean:.3f}",
+            f"{mean:.4f}",
             ha="center",
             fontsize=9
         )
@@ -3457,11 +3550,11 @@ def plot_lia_roc(
 
         if attack == "LIA_Direct_Model_Output":
 
-            label = "Direct model output"
+            label = "Authorised model output"
 
         else:
 
-            label = "Learned label attack"
+            label = "Calibrated output benchmark"
 
         for fold in sorted(
             subset["Fold"].unique()
@@ -3558,7 +3651,7 @@ def plot_lia_roc(
     )
 
     ax.set_title(
-        "Label Inference Attack: ROC",
+        "Stress-label prediction from authorised outputs (reference)",
         fontweight="bold"
     )
 
@@ -3678,7 +3771,7 @@ def plot_lia_performance(
             +
             bar.get_width() / 2,
             mean + 0.025,
-            f"{mean:.3f}",
+            f"{mean:.4f}",
             ha="center",
             fontsize=9
         )
@@ -3698,7 +3791,7 @@ def plot_lia_performance(
     )
 
     ax.set_title(
-        "Label Inference Performance",
+        "Authorised Output Label-Prediction Reference",
         fontweight="bold"
     )
 
@@ -3730,7 +3823,8 @@ def plot_lia_performance(
 def create_privacy_summary(
     mia_df,
     aia_df,
-    lia_df
+    lia_df,
+    update_lia_df=None
 ):
 
     rows = []
@@ -3809,47 +3903,18 @@ def create_privacy_summary(
                 )
         })
 
-    # LIA
-
+    # Direct and learned prediction-output LIA are task-prediction
     if (
-        lia_df is not None
-        and
-        not lia_df.empty
+        update_lia_df is not None
+        and not update_lia_df.empty
     ):
-
-        for attack in sorted(
-            lia_df["Attack"].unique()
-        ):
-
-            subset = lia_df[
-                lia_df["Attack"]
-                ==
-                attack
-            ]
-
-            rows.append({
-
-                "Attack_Type":
-                    "Label Inference",
-
-                "Method":
-                    attack,
-
-                "Primary_Metric":
-                    "ROC_AUC",
-
-                "Mean":
-                    subset[
-                        "ROC_AUC"
-                    ].mean(),
-
-                "SD":
-                    subset[
-                        "ROC_AUC"
-                    ].std(
-                        ddof=1
-                    )
-            })
+        rows.append({
+            "Attack_Type": "Client-update label-distribution inference",
+            "Method": "LIA_ClientUpdate_StressPrevalence",
+            "Primary_Metric": "MAE (lower is better)",
+            "Mean": update_lia_df["MAE"].mean(),
+            "SD": update_lia_df["MAE"].std(ddof=1)
+        })
 
     summary = pd.DataFrame(
         rows
@@ -3866,143 +3931,79 @@ def create_privacy_summary(
     return summary
 
 
-# PUBLICATION FIGURE: OVERALL PRIVACY RISK
+# PUBLICATION FIGURE: OVERALL (MIA) PRIVACY RISK
+def plot_overall_privacy_risk(summary):
 
-def plot_overall_privacy_risk(
-    summary
-):
+    if summary is None or summary.empty:
+        return
 
-    if summary.empty:
+    # Retain MIA results only
+    mia_summary = summary[
+        summary["Attack_Type"] == "Membership Inference"
+    ].copy()
 
+    if mia_summary.empty:
+        print("No MIA results available for Figure 8.")
         return
 
     labels = (
-        summary["Attack_Type"]
-        +
-        "\n"
-        +
-        summary["Method"]
-        .str.replace(
-            "MIA_",
-            "",
-            regex=False
-        )
-        .str.replace(
-            "LIA_",
-            "",
-            regex=False
-        )
-        .str.replace(
-            "_",
-            " ",
-            regex=False
-        )
+        mia_summary["Attack_Type"]
+        + "\n"
+        + mia_summary["Method"]
+        .str.replace("MIA_", "", regex=False)
+        .str.replace("_", " ", regex=False)
     )
 
-    means = (
-        summary["Mean"]
-        .astype(float)
-        .values
-    )
+    means = mia_summary["Mean"].astype(float).values
+    sds = mia_summary["SD"].astype(float).values
 
-    sds = (
-        summary["SD"]
-        .astype(float)
-        .values
-    )
+    fig, ax = plt.subplots(figsize=(10.0, 6.0))
 
-    colors = []
-
-    for attack_type in (
-        summary["Attack_Type"]
-    ):
-
-        if attack_type == "Membership Inference":
-
-            colors.append(
-                COLORS["MIA"]
-            )
-
-        elif attack_type == "Attribute Inference":
-
-            colors.append(
-                COLORS["AIA"]
-            )
-
-        else:
-
-            colors.append(
-                COLORS["LIA"]
-            )
-
-    fig, ax = plt.subplots(
-        figsize=(10.0, 6.0)
-    )
-
-    x = np.arange(
-        len(labels)
-    )
+    x = np.arange(len(labels))
 
     bars = ax.bar(
         x,
         means,
-        yerr=sds,
+        yerr=np.nan_to_num(sds, nan=0.0),
         capsize=4,
-        color=colors,
+        color=COLORS["MIA"],
         alpha=0.85,
         edgecolor="black",
         linewidth=0.7
     )
 
+    # Random membership-inference baseline
     ax.axhline(
         0.5,
         linestyle="--",
         color=COLORS["Random"],
         linewidth=1.5,
-        label="Random baseline"
+        label="Random baseline (AUC = 0.50)"
     )
 
-    for bar, mean in zip(
-        bars,
-        means
-    ):
+    for bar, mean in zip(bars, means):
 
         if np.isfinite(mean):
-
             ax.text(
-                bar.get_x()
-                +
-                bar.get_width() / 2,
+                bar.get_x() + bar.get_width() / 2,
                 mean + 0.025,
-                f"{mean:.3f}",
+                f"{mean:.4f}",
                 ha="center",
                 va="bottom",
                 fontsize=9
             )
 
-    ax.set_xticks(
-        x
-    )
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
 
-    ax.set_xticklabels(
-        labels,
-        rotation=35,
-        ha="right"
-    )
-
-    ax.set_ylabel(
-        "Primary attack performance"
-    )
+    ax.set_ylabel("Membership inference ROC-AUC")
 
     ax.set_title(
-        "Privacy Attack Performance Summary",
+        "Membership Inference Privacy Risk",
         fontweight="bold"
     )
 
-    ax.set_ylim(
-        0,
-        1
-    )
+    ax.set_ylim(0, 1)
 
     ax.grid(
         axis="y",
@@ -4020,6 +4021,51 @@ def plot_overall_privacy_risk(
     )
 
     plt.close(fig)
+
+# UPDATE-LIA FIGURES AND MEMBERSHIP-CONFOUNDING DIAGNOSTICS
+def plot_update_lia_results(prediction_df):
+    if prediction_df is None or prediction_df.empty:
+        print("[UPDATE-LIA] No predictions available; update-LIA plot skipped.")
+        return
+    d = prediction_df.copy()
+    fig, ax = plt.subplots(figsize=(7, 6))
+    ax.scatter(d["True_Stress_Fraction"], d["Inferred_Stress_Fraction"], alpha=.75, edgecolor="black", linewidth=.35)
+    lo = float(min(d["True_Stress_Fraction"].min(), d["Inferred_Stress_Fraction"].min()))
+    hi = float(max(d["True_Stress_Fraction"].max(), d["Inferred_Stress_Fraction"].max()))
+    ax.plot([lo, hi], [lo, hi], linestyle="--", color="black", label="Ideal inference")
+    ax.set_xlabel("Actual client stress-window fraction")
+    ax.set_ylabel("Inferred client stress-window fraction")
+    ax.set_title("Client-update label-distribution inference (LOSO by subject)")
+    ax.legend(); ax.grid(alpha=.25); fig.tight_layout()
+    save_publication_figure(fig, "Figure_9_Update_LIA_Actual_vs_Inferred")
+    plt.close(fig)
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.hist(d["Absolute_Error"].dropna(), bins=12, edgecolor="black", alpha=.8)
+    ax.set_xlabel("Absolute error in inferred stress fraction")
+    ax.set_ylabel("Number of held-out clients")
+    ax.set_title("Update-LIA absolute error distribution")
+    ax.grid(axis="y", alpha=.25); fig.tight_layout()
+    save_publication_figure(fig, "Figure_10_Update_LIA_Error_Distribution")
+    plt.close(fig)
+
+def plot_mia_subject_diagnostic(mia_df=None):
+    path = os.path.join(MIA_RESULTS_DIR, "MIA_Subject_Level.csv")
+    if not os.path.exists(path):
+        return
+    d = pd.read_csv(path)
+    if d.empty or not {"Membership", "Mean_Confidence"}.issubset(d.columns):
+        return
+    data = [d.loc[d["Membership"] == m, "Mean_Confidence"].dropna().values for m in [0, 1]]
+    if not all(len(x) for x in data):
+        return
+    fig, ax = plt.subplots(figsize=(7, 5))
+    ax.boxplot(data, labels=["Non-member subjects", "Member subjects"], showmeans=True)
+    ax.set_ylabel("Mean prediction confidence per subject")
+    ax.set_title("Subject-level MIA score distributions (descriptive diagnostic)")
+    ax.grid(axis="y", alpha=.25); fig.tight_layout()
+    save_publication_figure(fig, "Figure_11_MIA_Subject_Distribution_Diagnostic")
+    plt.close(fig)
+
 
 
 # DATASET SUMMARY
@@ -4136,6 +4182,21 @@ def save_configuration():
         "Run_Learned_LIA":
             RUN_LEARNED_LIA,
 
+        "Run_Update_LIA":
+            RUN_UPDATE_LIA,
+
+        "Membership_Unit":
+            "Federated client; one WESAD subject per client",
+
+        "MIA_Evaluation":
+            "Subject-level aggregated prediction features; GroupShuffleSplit by subject",
+
+        "Prediction_Output_LIA":
+            "Authorised task-output reference only; excluded from privacy-risk summary",
+
+        "Update_LIA":
+            "Client update-summary features predict client stress-window prevalence; leave-one-client-out",
+
         "Figure_DPI":
             FIG_DPI,
 
@@ -4171,6 +4232,27 @@ def main():
     print("-" * 50)
 
     save_configuration()
+
+    with open(
+        os.path.join(ATTACK_RESULTS_DIR, "Threat_Model_and_Interpretation.txt"),
+        "w",
+        encoding="utf-8"
+    ) as threat_file:
+        threat_file.write(
+            "Membership inference unit: one complete subject is one FL client.\n"
+            "MIA heuristic scores are aggregated to one row per subject; loss/correctness variants assume the candidate stress label is known.\n"
+            "Learned MIA features: subject-aggregated prediction confidence, margin, entropy, and probability.\n"
+            "Learned MIA: calibrated on labelled subject-level member/non-member examples; "
+            "GroupShuffleSplit prevents a subject and its overlapping windows from crossing partitions.\n"
+            "Subject-level permutation control tests whether membership AUC exceeds a shuffled-membership null.\n"
+            "Direct stress probabilities are the authorised prediction output and are not, by themselves, "
+            "evidence of additional privacy leakage.\n"
+            "Update-based LIA estimates client stress-window prevalence from update-summary metadata; "
+            "it is a client-level empirical attack, not gradient inversion. The stored Client_Stress_Fraction "
+            "column is evaluation ground truth only and is excluded from attacker features.\n"
+            "No formal DP guarantee is inferred from attack AUC. Consult the FL script's "
+            "client-level Gaussian RDP accounting output when PRIVACY_MODE=clip_dp.\n"
+        )
 
     # DATA
 
@@ -4254,13 +4336,22 @@ def main():
         assignments
     )
 
+    # Update-based LIA is separate from authorised prediction-output
+    # evaluation and is the privacy-relevant label-distribution attack.
+    if RUN_UPDATE_LIA:
+        update_lia_df, update_lia_predictions = run_update_lia(assignments)
+    else:
+        update_lia_df = pd.DataFrame()
+        update_lia_predictions = pd.DataFrame()
+
     # OVERALL SUMMARY
 
     privacy_summary = (
         create_privacy_summary(
             mia_df,
             aia_df,
-            lia_df
+            lia_df,
+            update_lia_df
         )
     )
 
@@ -4307,6 +4398,9 @@ def main():
         plot_overall_privacy_risk(
             privacy_summary
         )
+
+        plot_update_lia_results(update_lia_predictions)
+        plot_mia_subject_diagnostic(mia_df)
 
 
     # PRINT RESULTS
@@ -4449,6 +4543,12 @@ def main():
 
         "LIA_Summary":
             lia_summary,
+
+        "LIA_Update":
+            update_lia_df,
+
+        "LIA_Update_Predictions":
+            update_lia_predictions,
 
         "Privacy_Summary":
             privacy_summary
